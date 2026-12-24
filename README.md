@@ -97,13 +97,13 @@ above and its line in `expected-fixtures.txt`.
 ## Packaging
 
 ```bash
-npm run package   # produces gon-0.1.2.vsix
+npm run package   # produces gon-0.1.23.vsix
 ```
 
 Install on a clean VS Code:
 
 ```bash
-code --install-extension gon-0.1.2.vsix
+code --install-extension gon-0.1.23.vsix
 ```
 
 ## Development

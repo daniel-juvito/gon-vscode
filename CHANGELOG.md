@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.23]
 
 - **The saved file's package is checked, not the file alone** (`gon check --json <directory>`,
   needs Gon v1.10+): a contract declared in a sibling file now counts, and a save updates the
@@ -14,6 +14,7 @@
   text itself was edited. Columns are computed from the saved text.
 - **Highlighting:** a rune literal such as `'"'` no longer opens a string, and `!=` and `==`
   are single comparison operators.
+- Verified against **Gon v1.33.0**, which CI is pinned to.
 - Tests for the diagnostics lifecycle, the Go errors, the edits and the grammar; each fixture has
   its own directory; new fixtures `multifile` and `goerrors`.
 
