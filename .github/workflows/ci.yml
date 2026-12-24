@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   # The gon version the fixtures and expected-fixtures.txt are pinned to. Bump
   # it on purpose, together with the README and expected-fixtures.txt.
@@ -24,6 +27,19 @@ jobs:
         run: npm install --no-audit --no-fund
       - name: Compile and test (no gon needed)
         run: npm test
+      - name: Package
+        run: npm run package
+      - name: Release notes of this version
+        run: |
+          scripts/release-notes.sh > release-notes.md
+          cat release-notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vsix
+          path: |
+            gon-*.vsix
+            release-notes.md
+          if-no-files-found: error
 
   fixtures:
     name: Fixtures against gon
@@ -49,3 +65,38 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           GON="$(command -v gon)" npm test
+
+  # A version in package.json that has no release yet is released from main,
+  # with the package that the extension job built from the same commit.
+  release:
+    name: Release a new version
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [extension, fixtures]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vsix
+      - name: Create the tag and the GitHub release if they do not exist
+        run: |
+          set -euo pipefail
+          vsix=$(ls gon-*.vsix)
+          version=${vsix#gon-}
+          tag="v${version%.vsix}"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag is already released"
+            exit 0
+          fi
+          if gh api "repos/$GH_REPO/git/ref/tags/$tag" > /dev/null 2>&1; then
+            echo "::error::The tag $tag exists without a release. Delete the tag, or raise the version."
+            exit 1
+          fi
+          gh release create "$tag" "$vsix" --target "$GITHUB_SHA" --title "$tag" --notes-file release-notes.md
