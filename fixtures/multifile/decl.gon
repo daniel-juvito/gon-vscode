@@ -1,0 +1,6 @@
+package main
+
+// Need is called from use.gon: its contract is in another file of the package.
+func Need(p !*int) {
+	_ = p
+}

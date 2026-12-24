@@ -1,5 +1,22 @@
 # Changelog
 
+## [Unreleased]
+
+- **The saved file's package is checked, not the file alone** (`gon check --json <directory>`,
+  needs Gon v1.10+): a contract declared in a sibling file now counts, and a save updates the
+  diagnostics of every file of the package. `*_test.gon` files and files left out by build
+  constraints are still checked alone. Several independent `.gon` programs in one directory
+  are now reported as redeclarations, as `gon check <directory>` does.
+- **Go errors are shown.** Syntax, type and package errors and a malformed `//go:build` line,
+  which Gon prints on stderr only, appear in Problems with the source `go`, on the whole line.
+  A syntax error no longer leaves the old diagnostics in place.
+- **Diagnostics that arrive after an edit are moved with it**, or dropped when the reported
+  text itself was edited. Columns are computed from the saved text.
+- **Highlighting:** a rune literal such as `'"'` no longer opens a string, and `!=` and `==`
+  are single comparison operators.
+- Tests for the diagnostics lifecycle, the Go errors, the edits and the grammar; each fixture has
+  its own directory; new fixtures `multifile` and `goerrors`.
+
 ## [0.1.22]
 
 - Verified against **Gon v1.26.0**. The protocol is unchanged; v1.26 binds a local by the form of its initialiser (`x := &T{}`), so an assignment of nil or of an ordinary value to it is GN001 (with a hint in the message) and a comparison with nil is

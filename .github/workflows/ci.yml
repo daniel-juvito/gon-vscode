@@ -22,7 +22,7 @@ jobs:
           node-version: '20'
       - name: Install
         run: npm install --no-audit --no-fund
-      - name: Compile and test (protocol and range tests)
+      - name: Compile and test (no gon needed)
         run: npm test
 
   fixtures:
@@ -42,3 +42,10 @@ jobs:
         run: gon version
       - name: Check the fixtures against expected-fixtures.txt
         run: scripts/check-fixtures.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Extension tests with the real gon
+        run: |
+          npm install --no-audit --no-fund
+          GON="$(command -v gon)" npm test
