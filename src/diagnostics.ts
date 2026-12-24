@@ -2,27 +2,53 @@
  * On-save diagnostics via `gon check --json` (Diagnostic Protocol v1).
  *
  * Lifecycle:
- *   save → generation++ → kill previous → spawn gon check --json
- *        → if generation still current → validate schema → map → collection.set(uri)
+ *   save → generation++ → kill previous → spawn gon check --json <package dir>
+ *        → if generation still current → validate schema → map → collection.set
  *
- * Exit 0/1 → parse + render
- * Exit 2/3 → tooling failure (ignore stdout content)
+ * The saved file's directory is checked as one package, because a contract can
+ * be declared in a sibling file; the result replaces the diagnostics of every
+ * file of that package. A file that is never part of the package is checked alone.
+ *
+ * Exit 0/1 → parse + render, with the Go errors from stderr
+ * Exit 2/3 → tooling failure (ignore stdout content), preserve previous diagnostics
  * Stale generation → discard
- * Exit 2/3 tooling failure → preserve previous diagnostics for that URI
  *
  * No semantic Gon parser in TypeScript. No LSP.
  */
 
 import * as cp from "child_process";
+import * as fs from "fs";
+import * as path from "path";
 import * as vscode from "vscode";
-import { parseProtocolJson, ProtocolDiagnostic } from "./protocol";
+import { Edit, shiftRange, TextRange } from "./edits";
+import { GoError, parseGoErrors } from "./goerrors";
+import { parseProtocolJson, ProtocolDiagnostic, ProtocolRange } from "./protocol";
 import { protocolPosToVsCode } from "./range";
+
+interface RunResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+/** Diagnostics by file path. */
+type FileDiagnostics = Map<string, vscode.Diagnostic[]>;
+
+const GOOS =
+  "aix|android|darwin|dragonfly|freebsd|illumos|ios|js|linux|netbsd|openbsd|plan9|solaris|wasip1|windows";
+const GOARCH =
+  "386|amd64|arm|arm64|loong64|mips|mips64|mips64le|mipsle|ppc64|ppc64le|riscv64|s390x|wasm";
+const PLATFORM_SUFFIX = new RegExp(`_(${GOOS}|${GOARCH})\\.gon$`);
 
 export class GonDiagnostics implements vscode.Disposable {
   private readonly collection: vscode.DiagnosticCollection;
   private readonly output: vscode.OutputChannel;
+  /** Generations, processes and published files, by checked path (directory or file). */
   private readonly generations = new Map<string, number>();
   private readonly processes = new Map<string, cp.ChildProcess>();
+  private readonly published = new Map<string, Set<string>>();
+  /** Edits since the last save, by file path: what separates disk from editor. */
+  private readonly edits = new Map<string, Edit[]>();
   private readonly disposables: vscode.Disposable[] = [];
 
   constructor() {
@@ -31,23 +57,121 @@ export class GonDiagnostics implements vscode.Disposable {
     this.disposables.push(
       vscode.workspace.onDidSaveTextDocument((doc) => {
         if (doc.languageId === "gon") {
+          this.edits.delete(doc.uri.fsPath);
           void this.runForDocument(doc);
         }
+      }),
+      vscode.workspace.onDidChangeTextDocument((e) => this.recordEdits(e)),
+      vscode.workspace.onDidCloseTextDocument((doc) => {
+        this.edits.delete(doc.uri.fsPath);
       })
     );
   }
 
-  /** Run check for an open document (on-save). */
+  private recordEdits(e: vscode.TextDocumentChangeEvent): void {
+    if (e.document.languageId !== "gon" || e.document.uri.scheme !== "file") {
+      return;
+    }
+    const file = e.document.uri.fsPath;
+    if (!e.document.isDirty) {
+      this.edits.delete(file); // reverted or reloaded: the editor shows the disk text
+      return;
+    }
+    const list = this.edits.get(file) ?? [];
+    // The changes of one event do not overlap and share the coordinates of the
+    // text before it: from the bottom up, each one leaves the others in place.
+    const changes = [...e.contentChanges].sort((a, b) => b.rangeOffset - a.rangeOffset);
+    for (const c of changes) {
+      list.push({ range: c.range, text: c.text });
+    }
+    this.edits.set(file, list);
+  }
+
+  /** Check the package of a saved document. */
   async runForDocument(doc: vscode.TextDocument): Promise<void> {
     if (doc.uri.scheme !== "file") {
       return;
     }
-    const key = doc.uri.toString();
-    const generation = (this.generations.get(key) ?? 0) + 1;
-    this.generations.set(key, generation);
+    const file = doc.uri.fsPath;
+    const cwd = vscode.workspace.getWorkspaceFolder(doc.uri)?.uri.fsPath;
+    const base = path.basename(file);
+    // Package mode never includes these files.
+    if (base.endsWith("_test.gon") || base.startsWith("_") || base.startsWith(".")) {
+      await this.check(file, file, cwd);
+      return;
+    }
+    const constrained = /^\/\/go:build /m.test(doc.getText()) || PLATFORM_SUFFIX.test(base);
+    const reported = await this.check(path.dirname(file), file, cwd, !constrained);
+    // A file with a build constraint may be excluded from the package here, and
+    // gon does not say so when other files remain. Check it alone then.
+    if (constrained && reported === "nothing") {
+      await this.check(file, file, cwd);
+    }
+  }
 
-    // Kill previous process for this URI (optimization/cancellation).
-    const prev = this.processes.get(key);
+  /**
+   * Check `target` (a package directory or one file) and publish the result.
+   * "nothing" means the run says nothing about `savedFile`.
+   */
+  private async check(
+    target: string,
+    savedFile: string,
+    cwd: string | undefined,
+    reportFailure = true
+  ): Promise<"reported" | "nothing" | "discarded"> {
+    const result = await this.run(target, cwd);
+    if (!result) {
+      return "discarded";
+    }
+    const { exitCode, stdout, stderr } = result;
+
+    // Exit 2 / 3 → tooling failure. Preserve the most recent diagnostics (do
+    // not clear the Problems panel) and report the failure separately.
+    if (exitCode !== 0 && exitCode !== 1) {
+      if (reportFailure || !stderr.includes("build constraints exclude all")) {
+        this.output.appendLine(
+          `[gon] tooling failure for ${target} (exit ${exitCode}); preserving previous diagnostics\n${stderr}`
+        );
+      }
+      return "nothing";
+    }
+
+    if (stderr.trim()) {
+      this.output.appendLine(`[gon] ${target} (exit ${exitCode})\n${stderr}`);
+    }
+    const alone = target === savedFile;
+    let goErrors = parseGoErrors(stderr);
+    // The one exit 1 without an envelope: a file checked alone does not parse.
+    const parseFailure = exitCode === 1 && goErrors.some((e) => e.kind === "parse");
+    let items: ProtocolDiagnostic[] = [];
+    if (stdout.trim() || !parseFailure) {
+      const parsed = parseProtocolJson(stdout);
+      if (!parsed.ok) {
+        this.output.appendLine(
+          `[gon] protocol error for ${target}: ${parsed.reason}\nstdout:\n${stdout}`
+        );
+        return "nothing";
+      }
+      items = parsed.envelope.diagnostics;
+    }
+    if (alone) {
+      // Go cannot see the sibling files here, so its type errors are not reliable.
+      goErrors = goErrors.filter((e) => e.kind !== "type");
+    }
+
+    const dir = path.dirname(savedFile);
+    const byFile = this.mapResult(items, goErrors, dir, savedFile);
+    this.publish(target, savedFile, byFile);
+    return byFile.has(savedFile) ? "reported" : "nothing";
+  }
+
+  /** Run gon on `target`; undefined when a newer run replaced this one. */
+  private async run(target: string, cwd: string | undefined): Promise<RunResult | undefined> {
+    const generation = (this.generations.get(target) ?? 0) + 1;
+    this.generations.set(target, generation);
+
+    // Kill the previous process for this target (optimization/cancellation).
+    const prev = this.processes.get(target);
     if (prev && !prev.killed) {
       try {
         prev.kill();
@@ -58,21 +182,13 @@ export class GonDiagnostics implements vscode.Disposable {
 
     const gonPath =
       vscode.workspace.getConfiguration("gon").get<string>("path") || "gon";
-    const filePath = doc.uri.fsPath;
+    const child = cp.spawn(gonPath, ["check", "--json", target], { cwd });
+    this.processes.set(target, child);
 
-    const child = cp.spawn(gonPath, ["check", "--json", filePath], {
-      cwd: vscode.workspace.getWorkspaceFolder(doc.uri)?.uri.fsPath,
-    });
-    this.processes.set(key, child);
-
-    let stdout = "";
-    let stderr = "";
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
-    });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    child.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
 
     const exitCode: number = await new Promise((resolve) => {
       child.on("error", (err) => {
@@ -85,95 +201,139 @@ export class GonDiagnostics implements vscode.Disposable {
     });
 
     // Stale result: a newer save already started.
-    if (this.generations.get(key) !== generation) {
-      return;
+    if (this.generations.get(target) !== generation) {
+      return undefined;
     }
-    this.processes.delete(key);
-
-    // Exit 2 / 3 → tooling failure. Preserve the most recent diagnostics for
-    // this URI (do not clear the Problems panel) and report failure separately.
-    if (exitCode === 2 || exitCode === 3) {
-      this.output.appendLine(
-        `[gon] tooling failure for ${filePath} (exit ${exitCode}); preserving previous diagnostics\n${stderr}`
-      );
-      return;
-    }
-
-    // Exit 0 / 1 → parse + render.
-    if (exitCode !== 0 && exitCode !== 1) {
-      this.output.appendLine(
-        `[gon] unexpected exit ${exitCode} for ${filePath}\n${stderr}`
-      );
-      return;
-    }
-
-    const parsed = parseProtocolJson(stdout);
-    if (!parsed.ok) {
-      this.output.appendLine(
-        `[gon] protocol error for ${filePath}: ${parsed.reason}\nstdout:\n${stdout}`
-      );
-      return;
-    }
-
-    const diags = this.mapDiagnostics(doc, parsed.envelope.diagnostics);
-    // Per-URI set — never global clear on save.
-    this.collection.set(doc.uri, diags);
+    this.processes.delete(target);
+    return {
+      exitCode,
+      stdout: Buffer.concat(stdout).toString("utf8"),
+      stderr: Buffer.concat(stderr).toString("utf8"),
+    };
   }
 
-  private mapDiagnostics(
-    doc: vscode.TextDocument,
-    items: ProtocolDiagnostic[]
-  ): vscode.Diagnostic[] {
-    // items are already strict-validated by parseProtocolJson; no repair here.
-    const getLineText = (line: number): string => {
-      if (line < 0 || line >= doc.lineCount) {
-        return "";
+  /** Replace what earlier runs of `target` showed. Never a global clear. */
+  private publish(target: string, savedFile: string, byFile: FileDiagnostics): void {
+    // `savedFile` may have been checked alone before; this result replaces that.
+    for (const key of [target, savedFile]) {
+      for (const file of this.published.get(key) ?? []) {
+        if (!byFile.has(file)) {
+          this.collection.delete(vscode.Uri.file(file));
+        }
       }
-      return doc.lineAt(line).text;
+      this.published.delete(key);
+    }
+    for (const [file, diags] of byFile) {
+      this.collection.set(vscode.Uri.file(file), diags);
+    }
+    this.published.set(target, new Set(byFile.keys()));
+  }
+
+  private mapResult(
+    items: ProtocolDiagnostic[],
+    goErrors: GoError[],
+    dir: string,
+    savedFile: string
+  ): FileDiagnostics {
+    // Positions refer to the text gon read, which is the text on disk.
+    const texts = new Map<string, string[]>();
+    const linesOf = (file: string): string[] => {
+      let lines = texts.get(file);
+      if (!lines) {
+        try {
+          lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+        } catch {
+          lines = [];
+        }
+        texts.set(file, lines);
+      }
+      return lines;
+    };
+    const byFile: FileDiagnostics = new Map();
+    const add = (
+      file: string,
+      saved: TextRange,
+      message: string,
+      severity: vscode.DiagnosticSeverity
+    ): vscode.Diagnostic | undefined => {
+      const range = shiftRange(saved, this.edits.get(file) ?? []);
+      if (!range) {
+        return undefined; // the reported text was edited since the save
+      }
+      const diag = new vscode.Diagnostic(toVsRange(range), message, severity);
+      const list = byFile.get(file) ?? [];
+      list.push(diag);
+      byFile.set(file, list);
+      return diag;
+    };
+    const protocolRange = (file: string, r: ProtocolRange): TextRange => {
+      const lineText = (line: number): string => linesOf(file)[line] ?? "";
+      return {
+        start: protocolPosToVsCode(r.start, lineText),
+        end: protocolPosToVsCode(r.end, lineText),
+      };
     };
 
-    const out: vscode.Diagnostic[] = [];
+    // items are already strict-validated by parseProtocolJson; no repair here.
     for (const item of items) {
-      const start = protocolPosToVsCode(item.range.start, getLineText);
-      const end = protocolPosToVsCode(item.range.end, getLineText);
-
-      const severity =
+      const diag = add(
+        item.file,
+        protocolRange(item.file, item.range),
+        item.message,
         item.severity === "warning"
           ? vscode.DiagnosticSeverity.Warning
-          : vscode.DiagnosticSeverity.Error;
-
-      const diag = new vscode.Diagnostic(
-        new vscode.Range(start.line, start.character, end.line, end.character),
-        item.message,
-        severity
+          : vscode.DiagnosticSeverity.Error
       );
+      if (!diag) {
+        continue;
+      }
       diag.source = item.source;
       diag.code = item.code;
-
       if (item.relatedInformation && item.relatedInformation.length > 0) {
-        diag.relatedInformation = item.relatedInformation.map((ri) => {
-          const rs = protocolPosToVsCode(ri.location.range.start, getLineText);
-          const re = protocolPosToVsCode(ri.location.range.end, getLineText);
-          // Cross-file related: UTF-16 mapping uses this document's line text
-          // only when the related file is the same URI; otherwise columns are
-          // applied as protocol values (best available without reading the other file).
-          const relatedUri =
-            ri.location.file !== doc.uri.fsPath
-              ? vscode.Uri.file(ri.location.file)
-              : doc.uri;
-          return new vscode.DiagnosticRelatedInformation(
-            new vscode.Location(
-              relatedUri,
-              new vscode.Range(rs.line, rs.character, re.line, re.character)
-            ),
-            ri.message
-          );
-        });
+        diag.relatedInformation = item.relatedInformation.map(
+          (ri) =>
+            new vscode.DiagnosticRelatedInformation(
+              new vscode.Location(
+                vscode.Uri.file(ri.location.file),
+                toVsRange(protocolRange(ri.location.file, ri.location.range))
+              ),
+              ri.message
+            )
+        );
       }
-
-      out.push(diag);
     }
-    return out;
+
+    const seen = new Set<string>();
+    for (const e of goErrors) {
+      const file = e.file === undefined ? savedFile : sourceFile(e.file, dir);
+      const lines = linesOf(file);
+      const line =
+        e.line ??
+        (e.kind === "constraint"
+          ? Math.max(0, lines.findIndex((l) => l.startsWith("//go:build")))
+          : 0);
+      const key = `${file}:${line}:${e.message}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      // The whole line: a Go error has no reliable .gon column.
+      const text = lines[line] ?? "";
+      const indent = text.length - text.trimStart().length;
+      const diag = add(
+        file,
+        {
+          start: { line, character: indent },
+          end: { line, character: Math.max(indent, text.trimEnd().length) },
+        },
+        e.message,
+        vscode.DiagnosticSeverity.Error
+      );
+      if (diag) {
+        diag.source = "go";
+      }
+    }
+    return byFile;
   }
 
   dispose(): void {
@@ -188,10 +348,23 @@ export class GonDiagnostics implements vscode.Disposable {
     }
     this.processes.clear();
     this.generations.clear();
+    this.published.clear();
+    this.edits.clear();
     this.collection.dispose();
     this.output.dispose();
     for (const d of this.disposables) {
       d.dispose();
     }
   }
+}
+
+/** The file a Go error is about: gon names a.gon as the a.go it stands for. */
+function sourceFile(printed: string, dir: string): string {
+  const file = path.resolve(dir, printed);
+  const gon = file.replace(/\.go$/, ".gon");
+  return gon !== file && fs.existsSync(gon) ? gon : file;
+}
+
+function toVsRange(r: TextRange): vscode.Range {
+  return new vscode.Range(r.start.line, r.start.character, r.end.line, r.end.character);
 }
