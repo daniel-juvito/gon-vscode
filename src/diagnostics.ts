@@ -73,11 +73,16 @@ export class GonDiagnostics implements vscode.Disposable {
       return;
     }
     const file = e.document.uri.fsPath;
-    if (!e.document.isDirty) {
-      this.edits.delete(file); // reverted or reloaded: the editor shows the disk text
+    if (e.contentChanges.length === 0) {
+      // Only the dirty state changed. Clean: saved or reverted.
+      if (!e.document.isDirty) {
+        this.edits.delete(file);
+      }
       return;
     }
-    const list = this.edits.get(file) ?? [];
+    // VS Code reports the first edit of a saved document before it marks the
+    // document dirty, so a clean document here means the edits start now.
+    const list = e.document.isDirty ? (this.edits.get(file) ?? []) : [];
     // The changes of one event do not overlap and share the coordinates of the
     // text before it: from the bottom up, each one leaves the others in place.
     const changes = [...e.contentChanges].sort((a, b) => b.rangeOffset - a.rangeOffset);
@@ -85,6 +90,15 @@ export class GonDiagnostics implements vscode.Disposable {
       list.push({ range: c.range, text: c.text });
     }
     this.edits.set(file, list);
+  }
+
+  /** What separates the text on disk from the text in the editor. */
+  private editsSinceSave(file: string): readonly Edit[] {
+    const doc = vscode.workspace.textDocuments.find(
+      (d) => d.uri.scheme === "file" && d.uri.fsPath === file
+    );
+    // Clean with edits: the document was reloaded from disk.
+    return doc?.isDirty ? (this.edits.get(file) ?? []) : [];
   }
 
   /** Check the package of a saved document. */
@@ -256,7 +270,7 @@ export class GonDiagnostics implements vscode.Disposable {
       message: string,
       severity: vscode.DiagnosticSeverity
     ): vscode.Diagnostic | undefined => {
-      const range = shiftRange(saved, this.edits.get(file) ?? []);
+      const range = shiftRange(saved, this.editsSinceSave(file));
       if (!range) {
         return undefined; // the reported text was edited since the save
       }

@@ -66,6 +66,7 @@ const fakeVscode = {
     onDidCloseTextDocument: listen((f) => (onClose = f)),
     getConfiguration: () => ({ get: () => gonPath }),
     getWorkspaceFolder: () => undefined,
+    textDocuments: [] as unknown[],
   },
 };
 
@@ -101,12 +102,38 @@ export async function run(): Promise<void> {
   });
   const save = (name: string): Promise<void> =>
     gon.runForDocument(doc(name) as unknown as vscode.TextDocument);
-  const insert = (name: string, line: number, character: number, text: string): void => {
+  /** The open document with this name, as VS Code keeps it. */
+  const opened = (name: string) => {
+    const docs = fakeVscode.workspace.textDocuments as ReturnType<typeof doc>[];
+    let d = docs.find((x) => x.uri.fsPath === file(name));
+    if (!d) {
+      docs.push((d = doc(name)));
+    }
+    return d;
+  };
+  const setDirty = (name: string, isDirty: boolean): void => {
+    const document = opened(name);
+    if (document.isDirty !== isDirty) {
+      document.isDirty = isDirty;
+      onChange({ document, contentChanges: [] });
+    }
+  };
+  /** As VS Code does: the text changes first, then the dirty state. */
+  const insert = (
+    name: string,
+    line: number,
+    character: number,
+    text: string,
+    becomesDirty = true
+  ): void => {
     const pos = { line, character };
     onChange({
-      document: { ...doc(name), isDirty: true },
+      document: opened(name),
       contentChanges: [{ range: { start: pos, end: pos }, rangeOffset: 0, text }],
     });
+    if (becomesDirty) {
+      setDirty(name, true);
+    }
   };
   /** "file:line:start-end source message", zero-based. */
   const problems = (): string[] =>
@@ -146,6 +173,7 @@ ${body}`,
     dir = path.join(root, `p${n++}`);
     fs.mkdirSync(dir);
     shown.clear();
+    fakeVscode.workspace.textDocuments = [];
     output = "";
     gon = new Gon();
     try {
@@ -247,18 +275,26 @@ ${body}`,
         "a.gon:3:16-17 gon-check GN001",
         "b.gon:4:14-15 gon-check GN001",
       ]);
-      onSave(doc("b.gon")); // the editor and the disk agree again
+      setDirty("b.gon", false); // the editor and the disk agree again
+      onSave(opened("b.gon"));
       await save("a.gon");
       assert.deepStrictEqual(problems()[1], "b.gon:2:14-15 gon-check GN001");
     });
 
-    await test("a revert or a close forgets the edits", async () => {
+    await test("a revert, a reload or a close forgets the edits", async () => {
       write("a.gon", "package p\n\nvar p !*int = nil\n");
       script(reply(1, envelope(diag("a.gon", 2, 14))));
       insert("a.gon", 0, 0, "\n");
-      onChange({ document: doc("a.gon"), contentChanges: [] });
+      setDirty("a.gon", false);
       await save("a.gon");
       assert.deepStrictEqual(problems(), ["a.gon:2:14-15 gon-check GN001"]);
+      insert("a.gon", 0, 0, "\n", false); // reloaded from disk: it stays clean
+      await save("a.gon");
+      assert.deepStrictEqual(problems(), ["a.gon:2:14-15 gon-check GN001"]);
+      insert("a.gon", 0, 0, "// 1\n\n"); // only this edit is not on disk
+      await save("a.gon");
+      assert.deepStrictEqual(problems(), ["a.gon:4:14-15 gon-check GN001"]);
+      setDirty("a.gon", false);
       insert("a.gon", 0, 0, "\n");
       onClose(doc("a.gon"));
       await save("a.gon");
