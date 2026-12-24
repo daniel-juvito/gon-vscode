@@ -106,6 +106,14 @@ Install on a clean VS Code:
 code --install-extension gon-0.1.23.vsix
 ```
 
+## Releasing
+
+Raise `version` in `package.json` and add a `## [<version>]` section to
+`CHANGELOG.md` in a pull request. When it lands on `main` and CI passes, the
+`release` job in `ci.yml` creates the tag `v<version>` and a GitHub release with that
+section as notes and the `.vsix` attached. A version that is already released is
+left alone, so other commits release nothing. CI fails if the section is missing.
+
 ## Development
 
 ```bash
